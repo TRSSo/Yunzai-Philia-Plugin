@@ -1,0 +1,53 @@
+name: RPC Regression Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rpc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout Philia
+        uses: actions/checkout@v7
+        with:
+          repository: TRSSo/Philia
+          ref: 105119d44e0953a5a9b45200a26dc8208964edd3
+          path: Philia
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: '11.25.0'
+          run_install: false
+          cache: false
+
+      - name: Install and build Philia
+        working-directory: Philia
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm run build
+
+      - name: Link Philia and run RPC tests
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm test
