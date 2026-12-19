@@ -38,6 +38,8 @@ const adapter = new (class PhiliaAdapter {
 
   async login(client, send = Bot.sendMasterMsg.bind(Bot), is_server) {
     const { id } = await client.request("getSelfInfo")
+    if (!client.open)
+      throw Object.assign(Error("Philia 连接已断开"), { code: "RPC_DISCONNECTED" })
     const logger = {}
     for (const i of ["trace", "debug", "info", "mark", "warn", "error", "fatal"])
       logger[i] = (...args) => Bot.makeLog(i, args, id)
@@ -84,12 +86,43 @@ const adapter = new (class PhiliaAdapter {
   async connect(config, send) {
     if (config.role === "Client") {
       let path = config.path
-      if (path.startsWith("file://")) path = path.slice(7)
-      else if (!path.startsWith("tcp://")) path = getProjectDir(path, config.name || "Philia")
+      if (config.type === "Socket") {
+        if (path.startsWith("file://")) path = path.slice(7)
+        else if (!path.startsWith("tcp://")) path = getProjectDir(path, config.name || "Philia")
+      }
 
       const client = new Connect[config.type].Client(logger, this.handles, config.opts)
-      await client.connect(path)
-      return this.login(client, send)
+      // Interactive setup must report a failed connection instead of leaving an unsaved retry.
+      if (send) {
+        try {
+          await client.connect(path, 0)
+          const result = await this.login(client, send)
+          client.reconnect_allow = true
+          return result
+        } catch (err) {
+          client.forceClose()
+          throw err
+        }
+      }
+
+      // During startup, wait for a transport that is ready before trying to register the bot.
+      const ready = Promise.withResolvers()
+      const closed = client.closed_fn
+      const login = () => {
+        this.login(client).then(ready.resolve, err => {
+          if (err?.code === "RPC_DISCONNECTED" || !client.open) {
+            // OICQ may have installed its own callbacks before initial login was interrupted.
+            client.connected_fn = login
+            client.closed_fn = closed
+          } else {
+            client.forceClose()
+            ready.reject(err)
+          }
+        })
+      }
+      client.connected_fn = login
+      client.connect(path)
+      return ready.promise
     } else {
       this.server = new Connect[config.type].Server(logger, this.handles, {
         ...config.opts,

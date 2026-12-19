@@ -4,5 +4,8 @@
   "author": "TimeRainStarSky",
   "dependencies": {
     "philia": "link:Philia"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
   }
 }

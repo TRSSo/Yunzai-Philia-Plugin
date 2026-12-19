@@ -1,0 +1,281 @@
+import assert from "node:assert/strict"
+import { EventEmitter, once } from "node:events"
+import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { createRequire } from "node:module"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { test } from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import * as Connect from "philia/connect"
+
+const botId = "fixture-bot"
+const contact = { id: "fixture-contact", name: "Fixture contact" }
+const timeout = { send: 240, wait: 1400, idle: 20000 }
+const logger = Object.fromEntries(
+  ["trace", "debug", "info", "mark", "warn", "error", "fatal"].map(name => [name, () => {}]),
+)
+const options = { timeout }
+const wait = (source, name) => once(source, name, { signal: AbortSignal.timeout(3500) })
+
+async function loadPlugin(t) {
+  const root = await mkdtemp(join(tmpdir(), "philia-plugin-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  for (const dir of ["plugins/Philia", "node_modules", "lib/config", "lib/plugins"])
+    await mkdir(join(root, dir), { recursive: true })
+
+  const philiaPackage = fileURLToPath(import.meta.resolve("philia/package.json"))
+  const requirePhilia = createRequire(philiaPackage)
+  const ulidRoot = dirname(requirePhilia.resolve("ulid/package.json"))
+  const junction = process.platform === "win32" ? "junction" : "dir"
+  await symlink(dirname(philiaPackage), join(root, "node_modules/philia"), junction)
+  await symlink(ulidRoot, join(root, "node_modules/ulid"), junction)
+  await writeFile(join(root, "package.json"), '{"type":"module"}\n')
+  await writeFile(
+    join(root, "lib/config/config.js"),
+    "export default { bot: { cache_group_member: false } }",
+  )
+  await writeFile(
+    join(root, "lib/plugins/config.js"),
+    "export default async (_, config) => ({ config, configSave: async () => {} })",
+  )
+  const entry = join(root, "plugins/Philia/index.js")
+  await copyFile(new URL("../index.js", import.meta.url), entry)
+
+  const events = new EventEmitter()
+  const notices = []
+  globalThis.logger = { ...logger, yellow: String, green: String }
+  globalThis.plugin = class {}
+  const botHost = {
+    adapter: [],
+    uin: [],
+    makeLog() {},
+    sendMasterMsg: message => notices.push(message),
+    em(name, data) {
+      for (;;) {
+        events.emit(name, data)
+        const at = name.lastIndexOf(".")
+        if (at < 0) break
+        name = name.slice(0, at)
+      }
+    },
+  }
+  globalThis.Bot = botHost
+  events.on("connect", ({ self_id }) => {
+    if (!botHost.uin.includes(self_id)) botHost.uin.push(self_id)
+  })
+  await import(pathToFileURL(entry).href)
+  return { adapter: botHost.adapter[0], botHost, events, notices }
+}
+
+function implementation(t, type, overrides = {}) {
+  const subscriptions = []
+  const sent = []
+  const handlers = {
+    getSelfInfo: () => ({ id: botId, name: "Local fixture" }),
+    getVersion: () => ({
+      proto: { id: "local", name: "Local fixture", version: "1" },
+      impl: { id: "local", name: "Local fixture", version: "1" },
+    }),
+    getUserArray: () => [contact],
+    getGroupArray: () => [],
+    getSelfCookie: () => ({}),
+    getSelfCSRFToken: () => 0,
+    receiveEvent(req, peer) {
+      assert.ok(req.event.some(item => item.handle === "message.user"))
+      subscriptions.push(peer)
+    },
+    sendMsg(req) {
+      assert.equal(req.scene, "user")
+      assert.equal(req.id, contact.id)
+      const text = req.data[0].data
+      sent.push(text)
+      return overrides.sendMsg ? overrides.sendMsg(text) : { id: "sent", time: 1234 }
+    },
+    ...Object.fromEntries(Object.entries(overrides).filter(([name]) => name !== "sendMsg")),
+  }
+  const tcp = type === "Socket"
+  const server = new Connect[type].Server(logger, handlers, {
+    ...options,
+    ...(tcp ? {} : { ws: { host: "127.0.0.1", port: 0 } }),
+  })
+  const listener = () => (tcp ? server.socket : server.ws)
+  t.after(async () => {
+    if (listener()?.address()) await server.close()
+  })
+  return { server, subscriptions, sent, listener }
+}
+
+async function inbound(events, peer, text) {
+  const waiting = wait(events, "message.private.friend")
+  await peer.request("message.user", {
+    id: text,
+    type: "message",
+    scene: "user",
+    time: 1234,
+    user: contact,
+    summary: text,
+    message: [{ type: "text", data: text }],
+  })
+  const [message] = await waiting
+  assert.equal(message.self_id, botId)
+  assert.equal(message.user_id, contact.id)
+  assert.equal(message.raw_message, text)
+}
+
+async function unusedTcpPath() {
+  const reserve = createServer()
+  reserve.listen(0, "127.0.0.1")
+  await once(reserve, "listening")
+  const { port } = reserve.address()
+  await new Promise((resolve, reject) =>
+    reserve.close(error => (error ? reject(error) : resolve())),
+  )
+  return "tcp://127.0.0.1:" + port
+}
+
+for (const [type, interactive] of [["Socket", false], ["WebSocket", false], ["Socket", true]]) {
+  test(type + (interactive ? " interactive" : "") + ": ordinary calls and events recover without replaying an old send", {
+    timeout: 6000,
+  }, async t => {
+    const { adapter, botHost, events, notices } = await loadPlugin(t)
+    const started = Promise.withResolvers()
+    const finish = Promise.withResolvers()
+    const done = { id: "sent", time: 1234 }
+    const fixture = implementation(t, type, {
+      sendMsg(text) {
+        if (text !== "in flight") return done
+        started.resolve()
+        return finish.promise
+      },
+    })
+    let bot
+    t.after(() => {
+      finish.resolve(done)
+      bot?.client.forceClose()
+    })
+    const tcp = type === "Socket"
+    await (tcp ? fixture.server.listen("tcp://127.0.0.1:0") : fixture.server.listen())
+    const { port } = fixture.listener().address()
+    await adapter.connect({
+      type, role: "Client", path: (tcp ? "tcp" : "ws") + "://127.0.0.1:" + port, opts: options,
+    }, interactive ? message => notices.push(message) : undefined)
+    bot = botHost[botId]
+    const [first] = fixture.server.clients
+    assert.equal((await bot.sendPrivateMsg(contact.id, "before")).message_id, done.id)
+    await inbound(events, first, "before-event")
+
+    const held = assert.rejects(bot.sendPrivateMsg(contact.id, "in flight"), { code: "RPC_DISCONNECTED" })
+    void held.catch(() => {})
+    await started.promise
+    const offline = wait(events, "system.offline")
+    const recovered = wait(bot, "system.online")
+    first.forceClose()
+    await Promise.all([held, offline, recovered])
+    finish.resolve(done)
+
+    const [next] = fixture.server.clients
+    assert.notEqual(next, first)
+    assert.deepEqual(fixture.subscriptions, [first, next])
+    assert.equal(notices.length, 1)
+    assert.equal((await bot.sendPrivateMsg(contact.id, "after")).message_id, done.id)
+    await inbound(events, next, "after-event")
+    assert.deepEqual(fixture.sent, ["before", "in flight", "after"])
+  })
+}
+
+test("configured client registers and subscribes when a late server becomes available", {
+  timeout: 6000,
+}, async t => {
+  const { adapter, botHost, events } = await loadPlugin(t)
+  const path = await unusedTcpPath()
+  const fixture = implementation(t, "Socket")
+  let client
+  const connect = Connect.Socket.Client.prototype.connect
+  t.mock.method(Connect.Socket.Client.prototype, "connect", function (...args) {
+    client = this
+    return connect.apply(this, args)
+  })
+  t.after(() => client?.forceClose())
+  const open = adapter.connect({ type: "Socket", role: "Client", path, opts: options })
+  void open.catch(() => {})
+  for (let i = 0; i < 100 && !client?.reconnect_timeout; i++)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  assert.ok(client.reconnect_timeout, "the first attempt must fail before starting the server")
+  assert.equal(botHost[botId], undefined)
+
+  await fixture.server.listen(path)
+  await open
+  const [peer] = fixture.server.clients
+  assert.ok(botHost[botId].isOnline())
+  assert.deepEqual(fixture.subscriptions, [peer])
+  await inbound(events, peer, "ready-after-startup")
+})
+
+test("interactive setup does not keep an unconfigured connection retrying", async t => {
+  const { adapter } = await loadPlugin(t)
+  const path = await unusedTcpPath()
+  const connect = Connect.Socket.Client.prototype.connect
+  let client
+  t.mock.method(Connect.Socket.Client.prototype, "connect", function (...args) {
+    client = this
+    return connect.apply(this, args)
+  })
+  t.after(() => client?.forceClose())
+  await assert.rejects(
+    adapter.connect({ type: "Socket", role: "Client", path, opts: options }, () => {}),
+    { code: "ECONNREFUSED" },
+  )
+  assert.equal(client.reconnect_allow, false)
+  assert.equal(client.reconnect_timeout, undefined)
+})
+
+test("configured client retries registration when transport drops during initial login", {
+  timeout: 6000,
+}, async t => {
+  const { adapter, botHost, events } = await loadPlugin(t)
+  const loading = Promise.withResolvers()
+  const finishOld = Promise.withResolvers()
+  const version = {
+    proto: { id: "local", name: "Local fixture", version: "1" },
+    impl: { id: "local", name: "Local fixture", version: "1" },
+  }
+  t.after(() => finishOld.resolve(version))
+  let versionCalls = 0
+  const fixture = implementation(t, "Socket", {
+    getVersion() {
+      if (++versionCalls !== 1) return version
+      loading.resolve()
+      return finishOld.promise
+    },
+  })
+  await fixture.server.listen("tcp://127.0.0.1:0")
+  const connect = Connect.Socket.Client.prototype.connect
+  let client
+  t.mock.method(Connect.Socket.Client.prototype, "connect", function (...args) {
+    client = this
+    return connect.apply(this, args)
+  })
+  t.after(() => (client ?? botHost[botId]?.client)?.forceClose())
+  const registered = wait(events, "connect." + botId)
+  void registered.catch(() => {})
+  const open = adapter.connect({
+    type: "Socket",
+    role: "Client",
+    path: "tcp://127.0.0.1:" + fixture.listener().address().port,
+    opts: options,
+  })
+  void open.catch(() => {})
+  await loading.promise
+  assert.equal(botHost[botId], undefined)
+  const [oldPeer] = fixture.server.clients
+  oldPeer.forceClose()
+
+  await Promise.all([registered, open])
+  const [peer] = fixture.server.clients
+  assert.notEqual(peer, oldPeer)
+  finishOld.resolve(version)
+  assert.equal(versionCalls, 2)
+  assert.deepEqual(fixture.subscriptions, [peer])
+  await inbound(events, peer, "registered-after-drop")
+})
