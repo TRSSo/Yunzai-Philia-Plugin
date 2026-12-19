@@ -34,3 +34,6 @@ cd ../..
 
 使用 Node.js 24，在已按安装教程链接并构建 Philia 的插件目录运行 `pnpm test`。
 测试会加载原版插件并通过回环 TCP / WebSocket 连接本地实现端；Yunzai 宿主、账号和消息均为测试替身，不登录 QQ。
+
+GitHub Actions 会在推送到 `main`、向 `main` 提交 PR 或手动触发时运行同一套回归测试。
+工作流固定 Philia 的源码提交，不依赖移动的 `lib` 分支；更新该提交时应一起验证插件测试。
