@@ -29,3 +29,8 @@ cd ../..
 - #Philia设置
 - #Philia连接
 - #Philia删除 + `连接序号`
+
+## 本地回归测试
+
+使用 Node.js 24，在已按安装教程链接并构建 Philia 的插件目录运行 `pnpm test`。
+测试会加载原版插件并通过回环 TCP / WebSocket 连接本地实现端；Yunzai 宿主、账号和消息均为测试替身，不登录 QQ。
