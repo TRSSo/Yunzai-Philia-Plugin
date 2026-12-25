@@ -59,4 +59,4 @@ jobs:
       - name: Link Philia and run RPC tests
         run: |
           pnpm install --no-frozen-lockfile
-          pnpm test
+          node --test test/*.test.js

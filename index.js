@@ -29,39 +29,86 @@ const { config, configSave } = await makeConfig(
   },
 )
 
+function connectKey(item) {
+  return `${item.type}:${item.role}:${item.path ?? Path.resolve(item.name || "Philia")}`
+}
+
+function getConnectionStatus(entry) {
+  if (!entry) return { state: "离线", impl: "" }
+  if (entry.role === "Server") {
+    const server = entry.instance
+    const clients = server?.clients ? Array.from(server.clients) : []
+    const online = clients.find(c => c?.open)
+    if (online) {
+      const bot = online._botId ? Bot[online._botId] : undefined
+      const impl = bot?.version_info?.impl
+      const label = impl ? `${impl.name || impl.id}${impl.version ? ` ${impl.version}` : ""}` : ""
+      return { state: "在线", impl: label }
+    }
+    return { state: server ? "离线" : "离线", impl: "" }
+  }
+  const client = entry.instance
+  if (client?.open) {
+    const bot = entry.botId ? Bot[entry.botId] : undefined
+    const impl = bot?.version_info?.impl
+    const label = impl ? `${impl.name || impl.id}${impl.version ? ` ${impl.version}` : ""}` : ""
+    return { state: "在线", impl: label }
+  }
+  if (client?.reconnect_timeout) return { state: "重连中", impl: "" }
+  return { state: "离线", impl: "" }
+}
+
 const adapter = new (class PhiliaAdapter {
   constructor() {
     this.id = "Philia"
     this.name = "Philia"
     this.version = `v${pkg.version}`
+    this.handles = {}
+    this.servers = new Map()
+    this.clients = new Map()
   }
 
-  async login(client, send = Bot.sendMasterMsg.bind(Bot), is_server) {
+  async login(client, send = Bot.sendMasterMsg.bind(Bot), is_server, key) {
     const { id } = await client.request("getSelfInfo")
     if (!client.open)
       throw Object.assign(Error("Philia 连接已断开"), { code: "RPC_DISCONNECTED" })
-    const logger = {}
+
+    const prevBot = Bot[id]
+    if (prevBot?.client && prevBot.client !== client) {
+      logger.warn(`[${id}] 检测到重复连接，关闭旧连接`)
+      try {
+        prevBot.client.forceClose?.()
+      } catch (err) {
+        logger.debug(`[${id}] 关闭旧连接失败`, err)
+      }
+    }
+
+    const botLogger = {}
     for (const i of ["trace", "debug", "info", "mark", "warn", "error", "fatal"])
-      logger[i] = (...args) => Bot.makeLog(i, args, id)
-    client.logger = logger
+      botLogger[i] = (...args) => Bot.makeLog(i, args, id)
+    client.logger = botLogger
+    client._botId = id
 
     const bot = oicq.createClient(client, {
       cache_group_member: cfg.bot.cache_group_member,
       ...config.bot,
       ...config.bot[id],
-      logger,
+      logger: botLogger,
     })
-    Object.defineProperty(bot, "version", { get: () => bot.version_info.impl })
+    Object.defineProperty(bot, "version", { get: () => bot.version_info?.impl })
 
     await bot.login()
     Bot[id] = bot
+    if (key && this.clients.has(key)) {
+      this.clients.get(key).botId = id
+    }
 
     bot.on("system.offline", data => {
       Bot.em("system.offline", data)
       send(`[${id}] ${data.message}`)
       if (is_server)
         Bot.uin.some((i, index) => {
-          if (Bot[i].client === client) {
+          if (Bot[i]?.client === client) {
             Bot.uin.splice(index, 1)
             delete Bot[i]
             return true
@@ -78,28 +125,82 @@ const adapter = new (class PhiliaAdapter {
       Bot.em(`${data.post_type}.${data.request_type}.${data.sub_type}`, data),
     )
 
-    logger.mark(`${bot.version?.name}(${bot.version?.id}) ${bot.version?.version} 已连接`)
+    botLogger.mark(`${bot.version?.name}(${bot.version?.id}) ${bot.version?.version} 已连接`)
     Bot.em(`connect.${id}`, { self_id: id })
     return true
   }
 
-  async connect(config, send) {
-    if (config.role === "Client") {
-      let path = config.path
-      if (config.type === "Socket") {
+  async closeConnection(item) {
+    const key = connectKey(item)
+    if (item.role === "Server") {
+      const entry = this.servers.get(key)
+      this.servers.delete(key)
+      if (entry?.instance) {
+        if (entry.instance.clients) {
+          for (const peer of Array.from(entry.instance.clients)) {
+            peer?.forceClose?.()
+          }
+        }
+        if (typeof entry.instance.close === "function") {
+          await entry.instance.close()
+        }
+      }
+      return Boolean(entry)
+    }
+    const entry = this.clients.get(key)
+    this.clients.delete(key)
+    if (entry?.instance) {
+      entry.instance.reconnect_allow = false
+      entry.instance.forceClose?.()
+    }
+    if (entry?.botId && Bot[entry.botId]?.client === entry.instance) {
+      const idx = Bot.uin.indexOf(entry.botId)
+      if (idx >= 0) Bot.uin.splice(idx, 1)
+      delete Bot[entry.botId]
+    }
+    return Boolean(entry)
+  }
+
+  async reconnectConnection(item, send) {
+    await this.closeConnection(item)
+    return this.connect(item, send)
+  }
+
+  getConnectionInfo(item) {
+    const key = connectKey(item)
+    const entry = item.role === "Server" ? this.servers.get(key) : this.clients.get(key)
+    return getConnectionStatus(entry)
+  }
+
+  async connect(item, send) {
+    const key = connectKey(item)
+    const opts = {
+      ...item.opts,
+      meta: {
+        id: item.opts?.meta?.id || ulid(),
+        name: "TRSS-Yunzai",
+        ...item.opts?.meta,
+      },
+    }
+    if (item.role === "Client") {
+      let path = item.path
+      if (item.type === "Socket") {
         if (path.startsWith("file://")) path = path.slice(7)
-        else if (!path.startsWith("tcp://")) path = getProjectDir(path, config.name || "Philia")
+        else if (!path.startsWith("tcp://")) path = getProjectDir(path, item.name || "Philia")
       }
 
-      const client = new Connect[config.type].Client(logger, this.handles, config.opts)
+      const client = new Connect[item.type].Client(logger, this.handles, opts)
+      this.clients.set(key, { role: "Client", instance: client, botId: undefined })
+
       // Interactive setup must report a failed connection instead of leaving an unsaved retry.
       if (send) {
         try {
           await client.connect(path, 0)
-          const result = await this.login(client, send)
+          const result = await this.login(client, send, false, key)
           client.reconnect_allow = true
           return result
         } catch (err) {
+          this.clients.delete(key)
           client.forceClose()
           throw err
         }
@@ -109,12 +210,13 @@ const adapter = new (class PhiliaAdapter {
       const ready = Promise.withResolvers()
       const closed = client.closed_fn
       const login = () => {
-        this.login(client).then(ready.resolve, err => {
+        this.login(client, undefined, false, key).then(ready.resolve, err => {
           if (err?.code === "RPC_DISCONNECTED" || !client.open) {
             // OICQ may have installed its own callbacks before initial login was interrupted.
             client.connected_fn = login
             client.closed_fn = closed
           } else {
+            this.clients.delete(key)
             client.forceClose()
             ready.reject(err)
           }
@@ -124,19 +226,20 @@ const adapter = new (class PhiliaAdapter {
       client.connect(path)
       return ready.promise
     } else {
-      this.server = new Connect[config.type].Server(logger, this.handles, {
-        ...config.opts,
-        connected_fn: client => this.login(client, send, true),
+      const server = new Connect[item.type].Server(logger, this.handles, {
+        ...opts,
+        connected_fn: client => this.login(client, send, true, key),
       })
-      await this.server.listen(config.path ?? Path.resolve(config.name || "Philia"))
+      this.servers.set(key, { role: "Server", instance: server })
+      await server.listen(item.path ?? Path.resolve(item.name || "Philia"))
     }
   }
 
   async load() {
-    for (const connect of config.connect)
+    for (const item of config.connect)
       await Bot.sleep(
         5000,
-        this.connect(connect).catch(error => logger.error({ ...connect, error })),
+        this.connect(item).catch(error => logger.error({ ...item, error })),
       )
   }
 })()
@@ -161,6 +264,11 @@ export class PhiliaAdapter extends plugin {
           permission: config.permission,
         },
         {
+          reg: "^#(P|p)(hilia)?重连\\d*$",
+          fnc: "Reconnect",
+          permission: config.permission,
+        },
+        {
           reg: "^#(P|p)(hilia)?设置$",
           fnc: "Set",
           permission: config.permission,
@@ -170,18 +278,51 @@ export class PhiliaAdapter extends plugin {
   }
 
   List() {
-    return this.reply(
-      `共${config.connect.length}个连接：\n${config.connect.map((i, id) => `${id + 1}. ${i.type} ${i.role} ${i.path ?? Path.resolve("Philia")}`).join("\n")}`,
-      true,
-    )
+    if (!config.connect.length) return this.reply("共0个连接", true)
+    const lines = config.connect.map((i, id) => {
+      const { state, impl } = adapter.getConnectionInfo(i)
+      const target = i.path ?? Path.resolve(i.name || "Philia")
+      const implText = impl ? ` [${impl}]` : ""
+      return `${id + 1}. [${state}]${implText} ${i.type} ${i.role} ${target}`
+    })
+    return this.reply(`共${config.connect.length}个连接：\n${lines.join("\n")}`, true)
   }
 
   async Del() {
     const id = Number(this.e.msg.replace(/^#(P|p)(hilia)?删除/, "")) - 1
     if (!config.connect[id]) return this.reply("未找到该地址")
-    config.connect.splice(id, 1)
+    const [removed] = config.connect.splice(id, 1)
+    await adapter.closeConnection(removed)
     await configSave()
-    return this.reply("删除成功，重启后生效", true)
+    return this.reply("删除成功并已关闭连接", true)
+  }
+
+  async Reconnect() {
+    const raw = this.e.msg.replace(/^#(P|p)(hilia)?重连/, "").trim()
+    if (!config.connect.length) return this.reply("当前没有已保存的连接")
+    if (raw) {
+      const id = Number(raw) - 1
+      const item = config.connect[id]
+      if (!item) return this.reply("未找到该地址")
+      try {
+        await adapter.reconnectConnection(item, this.reply.bind(this))
+        return this.reply(`重连 ${id + 1} 成功`, true)
+      } catch (err) {
+        logger.error(err)
+        return this.reply(`重连失败：${err.message}`, true)
+      }
+    }
+    const results = []
+    for (let i = 0; i < config.connect.length; i++) {
+      try {
+        await adapter.reconnectConnection(config.connect[i])
+        results.push(`${i + 1}. 成功`)
+      } catch (err) {
+        logger.error(err)
+        results.push(`${i + 1}. 失败：${err.message}`)
+      }
+    }
+    return this.reply(`重连完成：\n${results.join("\n")}`, true)
   }
 
   async Set() {
@@ -189,7 +330,7 @@ export class PhiliaAdapter extends plugin {
       (await this.awaitContext()).message
         .reduce((a, b) => (b.type === "text" ? a + b.text : a), "")
         .trim()
-    const connect = { opts: { meta: { id: ulid() } } }
+    const connect = { opts: { meta: { id: ulid(), name: "TRSS-Yunzai" } } }
 
     await this.reply("请选择 Philia 协议类型\n1. Socket\n2. WebSocket")
     let choose = await get()
