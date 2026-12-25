@@ -279,3 +279,32 @@ test("configured client retries registration when transport drops during initial
   assert.deepEqual(fixture.subscriptions, [peer])
   await inbound(events, peer, "registered-after-drop")
 })
+
+test("adapter initializes handles and servers Map, shows live status, hot-closes on delete, and reconnects", async t => {
+  const { adapter, botHost } = await loadPlugin(t)
+  assert.deepEqual(adapter.handles, {})
+  assert.ok(adapter.servers instanceof Map)
+
+  const fixture = implementation(t, "Socket")
+  await fixture.server.listen("tcp://127.0.0.1:0")
+  const item = {
+    type: "Socket",
+    role: "Client",
+    path: "tcp://127.0.0.1:" + fixture.listener().address().port,
+    opts: options,
+  }
+
+  await adapter.connect(item, () => {})
+  const onlineInfo = adapter.getConnectionInfo(item)
+  assert.equal(onlineInfo.state, "在线")
+  assert.match(onlineInfo.impl, /Local fixture/)
+
+  const stale = { forceCloseCalled: false, forceClose() { this.forceCloseCalled = true } }
+  botHost[botId].client = stale
+  await adapter.reconnectConnection(item, () => {})
+  assert.equal(stale.forceCloseCalled, true)
+
+  const closed = await adapter.closeConnection(item)
+  assert.equal(closed, true)
+  assert.equal(adapter.getConnectionInfo(item).state, "离线")
+})
