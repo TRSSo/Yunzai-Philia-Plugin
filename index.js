@@ -45,7 +45,9 @@ function getConnectionStatus(entry) {
       const label = impl ? `${impl.name || impl.id}${impl.version ? ` ${impl.version}` : ""}` : ""
       return { state: "在线", impl: label }
     }
-    return { state: server ? "离线" : "离线", impl: "" }
+    const listener = server?.socket ?? server?.ws
+    const active = listener ? Boolean(listener.listening || listener.address?.()) : Boolean(server)
+    return { state: active ? "在线" : "离线", impl: "" }
   }
   const client = entry.instance
   if (client?.open) {
@@ -315,7 +317,7 @@ export class PhiliaAdapter extends plugin {
     const results = []
     for (let i = 0; i < config.connect.length; i++) {
       try {
-        await adapter.reconnectConnection(config.connect[i])
+        await adapter.reconnectConnection(config.connect[i], this.reply.bind(this))
         results.push(`${i + 1}. 成功`)
       } catch (err) {
         logger.error(err)
