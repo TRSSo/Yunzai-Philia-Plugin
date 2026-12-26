@@ -29,8 +29,47 @@ const { config, configSave } = await makeConfig(
   },
 )
 
+function normalizeConnectItem(item) {
+  if (!item || typeof item !== "object") return item
+  const normalized = { ...item }
+  if (normalized.type === "Socket" && normalized.role === "Client" && typeof normalized.path === "string") {
+    const trimmed = normalized.path.trim()
+    if (trimmed && !trimmed.startsWith("tcp://") && !trimmed.startsWith("file://")) {
+      normalized.path = `file://${trimmed}`
+    } else {
+      normalized.path = trimmed
+    }
+  } else if (typeof normalized.path === "string") {
+    normalized.path = normalized.path.trim()
+  }
+  if (typeof normalized.access_token === "string") {
+    const tok = normalized.access_token.trim()
+    if (tok) normalized.access_token = tok
+    else delete normalized.access_token
+  }
+  return normalized
+}
+
 function connectKey(item) {
   return `${item.type}:${item.role}:${item.path ?? Path.resolve(item.name || "Philia")}`
+}
+
+function connectSignature(item) {
+  const token = item?.access_token ?? item?.opts?.access_token ?? ""
+  return `${connectKey(item)}|name=${item?.name || ""}|token=${token}`
+}
+
+function removeBotEntry(id, clientMatch) {
+  if (!id) return
+  if (clientMatch && Bot[id]?.client !== clientMatch) return
+  if (Array.isArray(Bot.uin)) {
+    for (let i = Bot.uin.length - 1; i >= 0; i--) {
+      if (Bot.uin[i] === id && (!clientMatch || Bot[id]?.client === clientMatch)) {
+        Bot.uin.splice(i, 1)
+      }
+    }
+  }
+  delete Bot[id]
 }
 
 function getConnectionStatus(entry) {
@@ -75,6 +114,13 @@ const adapter = new (class PhiliaAdapter {
     if (!client.open)
       throw Object.assign(Error("Philia 连接已断开"), { code: "RPC_DISCONNECTED" })
 
+    // Handle remote UIN switch cleanly on reconnecting client
+    const prevId = client._botId
+    if (prevId && prevId !== id) {
+      logger.info(`[${prevId}] 检测到远端账号切换 -> ${id}，清理旧账号注册`)
+      removeBotEntry(prevId, client)
+    }
+
     const prevBot = Bot[id]
     if (prevBot?.client && prevBot.client !== client) {
       logger.warn(`[${id}] 检测到重复连接，关闭旧连接`)
@@ -104,19 +150,33 @@ const adapter = new (class PhiliaAdapter {
     if (key && this.clients.has(key)) {
       this.clients.get(key).botId = id
     }
+    if (is_server && key && this.servers.has(key)) {
+      const serverEntry = this.servers.get(key)
+      serverEntry.botIds ??= new Set()
+      if (prevId && prevId !== id) serverEntry.botIds.delete(prevId)
+      serverEntry.botIds.add(id)
+    }
+
+    bot.on("system.uin_change", data => {
+      const newId = data?.new_uin ?? data?.uin ?? data?.id
+      if (!newId || newId === client._botId) return
+      const oldId = client._botId
+      logger.info(`[${oldId}] 收到 system.uin_change -> ${newId}，重新注册账号`)
+      removeBotEntry(oldId, client)
+      this.login(client, send, is_server, key).catch(err =>
+        logger.error(`[${newId}] 账号切换重新注册失败`, err),
+      )
+    })
 
     bot.on("system.offline", data => {
       Bot.em("system.offline", data)
       send(`[${id}] ${data.message}`)
-      if (is_server)
-        Bot.uin.some((i, index) => {
-          if (Bot[i]?.client === client) {
-            Bot.uin.splice(index, 1)
-            delete Bot[i]
-            return true
-          }
-          return false
-        })
+      if (is_server) {
+        removeBotEntry(id, client)
+        if (key && this.servers.has(key)) {
+          this.servers.get(key).botIds?.delete(id)
+        }
+      }
     })
 
     bot.on("message", data =>
@@ -140,8 +200,15 @@ const adapter = new (class PhiliaAdapter {
       if (entry?.instance) {
         if (entry.instance.clients) {
           for (const peer of Array.from(entry.instance.clients)) {
+            if (peer?._botId) removeBotEntry(peer._botId, peer)
             peer?.forceClose?.()
           }
+        }
+        if (entry.botIds) {
+          for (const bid of Array.from(entry.botIds)) {
+            removeBotEntry(bid)
+          }
+          entry.botIds.clear()
         }
         if (typeof entry.instance.close === "function") {
           await entry.instance.close()
@@ -155,10 +222,10 @@ const adapter = new (class PhiliaAdapter {
       entry.instance.reconnect_allow = false
       entry.instance.forceClose?.()
     }
-    if (entry?.botId && Bot[entry.botId]?.client === entry.instance) {
-      const idx = Bot.uin.indexOf(entry.botId)
-      if (idx >= 0) Bot.uin.splice(idx, 1)
-      delete Bot[entry.botId]
+    if (entry?.botId) {
+      removeBotEntry(entry.botId, entry.instance)
+    } else if (entry?.instance?._botId) {
+      removeBotEntry(entry.instance._botId, entry.instance)
     }
     return Boolean(entry)
   }
@@ -176,8 +243,10 @@ const adapter = new (class PhiliaAdapter {
 
   async connect(item, send) {
     const key = connectKey(item)
+    const accessToken = item.access_token ?? item.opts?.access_token
     const opts = {
       ...item.opts,
+      ...(accessToken ? { access_token: accessToken } : {}),
       meta: {
         id: item.opts?.meta?.id || ulid(),
         name: "TRSS-Yunzai",
@@ -192,7 +261,12 @@ const adapter = new (class PhiliaAdapter {
       }
 
       const client = new Connect[item.type].Client(logger, this.handles, opts)
-      this.clients.set(key, { role: "Client", instance: client, botId: undefined })
+      this.clients.set(key, {
+        role: "Client",
+        instance: client,
+        botId: undefined,
+        signature: connectSignature(item),
+      })
 
       // Interactive setup must report a failed connection instead of leaving an unsaved retry.
       if (send) {
@@ -232,7 +306,12 @@ const adapter = new (class PhiliaAdapter {
         ...opts,
         connected_fn: client => this.login(client, send, true, key),
       })
-      this.servers.set(key, { role: "Server", instance: server })
+      this.servers.set(key, {
+        role: "Server",
+        instance: server,
+        botIds: new Set(),
+        signature: connectSignature(item),
+      })
       await server.listen(item.path ?? Path.resolve(item.name || "Philia"))
     }
   }
@@ -246,7 +325,61 @@ const adapter = new (class PhiliaAdapter {
   }
 })()
 
+async function applyConnectConfig(nextConnect = [], send) {
+  const normalizedList = Array.isArray(nextConnect)
+    ? nextConnect.map(normalizeConnectItem).filter(Boolean)
+    : []
+  const prevList = Array.isArray(config.connect) ? config.connect : []
+  const prevByKey = new Map(prevList.map(item => [connectKey(item), item]))
+  const nextByKey = new Map(normalizedList.map(item => [connectKey(item), item]))
+
+  // Close removed or modified connections
+  for (const [key, prevItem] of prevByKey.entries()) {
+    const nextItem = nextByKey.get(key)
+    if (!nextItem || connectSignature(prevItem) !== connectSignature(nextItem)) {
+      await adapter.closeConnection(prevItem)
+    }
+  }
+
+  // Also close any orphaned live connections missing from prevList
+  for (const map of [adapter.servers, adapter.clients]) {
+    for (const [key, entry] of Array.from(map.entries())) {
+      const nextItem = nextByKey.get(key)
+      if (!nextItem || (entry.signature && entry.signature !== connectSignature(nextItem))) {
+        const [type, role, ...rest] = key.split(":")
+        await adapter.closeConnection({ type, role, path: rest.join(":") })
+      }
+    }
+  }
+
+  config.connect = normalizedList
+  await configSave()
+
+  const errors = []
+  for (const item of normalizedList) {
+    const key = connectKey(item)
+    const active = item.role === "Server" ? adapter.servers.get(key) : adapter.clients.get(key)
+    if (active && active.signature === connectSignature(item)) continue
+    try {
+      await adapter.connect(item, send)
+    } catch (err) {
+      logger.error({ ...item, error: err })
+      errors.push({ item, error: err })
+    }
+  }
+  return { count: normalizedList.length, errors }
+}
+
 Bot.adapter.push(adapter)
+
+export {
+  adapter,
+  applyConnectConfig,
+  config,
+  configSave,
+  connectKey,
+  normalizeConnectItem,
+}
 
 export class PhiliaAdapter extends plugin {
   constructor() {
@@ -271,7 +404,7 @@ export class PhiliaAdapter extends plugin {
           permission: config.permission,
         },
         {
-          reg: "^#(P|p)(hilia)?设置$",
+          reg: "^#(P|p)(hilia)?设置(?:\\s+(.+))?$",
           fnc: "Set",
           permission: config.permission,
         },
@@ -332,7 +465,16 @@ export class PhiliaAdapter extends plugin {
       (await this.awaitContext()).message
         .reduce((a, b) => (b.type === "text" ? a + b.text : a), "")
         .trim()
-    const connect = { opts: { meta: { id: ulid(), name: "TRSS-Yunzai" } } }
+    const inlineToken = (this.e?.msg ?? "")
+      .replace(/^#(P|p)(hilia)?设置/, "")
+      .trim()
+    const connect = {
+      ...(inlineToken ? { access_token: inlineToken } : {}),
+      opts: {
+        ...(inlineToken ? { access_token: inlineToken } : {}),
+        meta: { id: ulid(), name: "TRSS-Yunzai" },
+      },
+    }
 
     await this.reply("请选择 Philia 协议类型\n1. Socket\n2. WebSocket")
     let choose = await get()
