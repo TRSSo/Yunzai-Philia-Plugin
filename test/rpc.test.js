@@ -37,7 +37,7 @@ async function loadPlugin(t) {
   )
   await writeFile(
     join(root, "lib/plugins/config.js"),
-    "export default async (_, config) => ({ config, configSave: async () => {} })",
+    "export default async (_, config) => ({ config: (globalThis.__philiaTestConfig = config), configSave: async () => {} })",
   )
   const entry = join(root, "plugins/Philia/index.js")
   await copyFile(new URL("../index.js", import.meta.url), entry)
@@ -64,8 +64,8 @@ async function loadPlugin(t) {
   events.on("connect", ({ self_id }) => {
     if (!botHost.uin.includes(self_id)) botHost.uin.push(self_id)
   })
-  await import(pathToFileURL(entry).href)
-  return { adapter: botHost.adapter[0], botHost, events, notices }
+  const mod = await import(pathToFileURL(entry).href)
+  return { adapter: botHost.adapter[0], PhiliaAdapter: mod.PhiliaAdapter, botHost, events, notices }
 }
 
 function implementation(t, type, overrides = {}) {
@@ -308,3 +308,43 @@ test("adapter initializes handles and servers Map, shows live status, hot-closes
   assert.equal(closed, true)
   assert.equal(adapter.getConnectionInfo(item).state, "离线")
 })
+
+test("Server role reports 在线 while listening and bulk #Philia重连 forwards reply callback", async t => {
+  const { adapter, PhiliaAdapter } = await loadPlugin(t)
+  const testConfig = globalThis.__philiaTestConfig
+  const serverItem = {
+    type: "Socket",
+    role: "Server",
+    path: "tcp://127.0.0.1:0",
+    opts: options,
+  }
+  t.after(() => adapter.closeConnection(serverItem))
+
+  await adapter.connect(serverItem, () => {})
+  assert.equal(adapter.getConnectionInfo(serverItem).state, "在线")
+  await adapter.closeConnection(serverItem)
+  assert.equal(adapter.getConnectionInfo(serverItem).state, "离线")
+
+  const secondItem = { type: "Socket", role: "Server", path: "tcp://127.0.0.1:0", opts: options }
+  testConfig.connect.push(serverItem, secondItem)
+  const sendArgs = []
+  const origReconnect = adapter.reconnectConnection.bind(adapter)
+  adapter.reconnectConnection = async (item, send) => {
+    sendArgs.push(typeof send)
+    return origReconnect(item, send)
+  }
+
+  const replies = []
+  const pluginInst = new PhiliaAdapter()
+  pluginInst.e = { msg: "#Philia重连" }
+  pluginInst.reply = msg => replies.push(msg)
+  await pluginInst.Reconnect()
+
+  assert.deepEqual(sendArgs, ["function", "function"])
+  assert.equal(replies.length, 1)
+  assert.match(replies[0], /重连完成/)
+  assert.match(replies[0], /1\. 成功/)
+  assert.match(replies[0], /2\. 成功/)
+  await adapter.closeConnection(secondItem)
+})
+
