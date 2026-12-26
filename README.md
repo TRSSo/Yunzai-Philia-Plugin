@@ -26,9 +26,19 @@ cd ../..
 
 ## 使用教程
 
-- #Philia设置
-- #Philia连接
-- #Philia删除 + `连接序号`
+- `#Philia设置`（可选附带访问令牌：`#Philia设置 <access_token>`）
+- `#Philia连接`：查看所有已保存连接的在线状态与实现端版本
+- `#Philia重连[序号]`：重连指定序号连接，省略序号则批量重连全部连接
+- `#Philia删除<序号>`：删除并热关闭指定连接，自动清理 `Bot` 与 `Bot.uin` 注册
+
+## Guoba-Plugin 可视化配置
+
+安装 [Guoba-Plugin](https://github.com/guoba-yunzai/guoba-plugin) 后，可在面板中直接管理：
+
+- 管理命令权限（`permission`）
+- Bot 行为参数（`bot.cache_group_member`、`bot.ignore_self`、`bot.reconn_interval`）
+- 连接列表（`connect`）：支持 `type`、`role`、`path`、`name` 与可选 `access_token`
+- 保存后自动对比当前活动连接，热关闭已移除或变更的旧连接并连接新增/修改的连接，无需重启 Yunzai。
 
 ## 本地回归测试
 

@@ -41,6 +41,8 @@ async function loadPlugin(t) {
   )
   const entry = join(root, "plugins/Philia/index.js")
   await copyFile(new URL("../index.js", import.meta.url), entry)
+  const guobaEntry = join(root, "plugins/Philia/guoba.support.js")
+  await copyFile(new URL("../guoba.support.js", import.meta.url), guobaEntry)
 
   const events = new EventEmitter()
   const notices = []
@@ -65,7 +67,17 @@ async function loadPlugin(t) {
     if (!botHost.uin.includes(self_id)) botHost.uin.push(self_id)
   })
   const mod = await import(pathToFileURL(entry).href)
-  return { adapter: botHost.adapter[0], PhiliaAdapter: mod.PhiliaAdapter, botHost, events, notices }
+  const guobaMod = await import(pathToFileURL(guobaEntry).href)
+  return {
+    adapter: botHost.adapter[0],
+    PhiliaAdapter: mod.PhiliaAdapter,
+    normalizeConnectItem: mod.normalizeConnectItem,
+    applyConnectConfig: mod.applyConnectConfig,
+    supportGuoba: guobaMod.supportGuoba,
+    botHost,
+    events,
+    notices,
+  }
 }
 
 function implementation(t, type, overrides = {}) {
@@ -346,5 +358,127 @@ test("Server role reports 在线 while listening and bulk #Philia重连 forwards
   assert.match(replies[0], /1\. 成功/)
   assert.match(replies[0], /2\. 成功/)
   await adapter.closeConnection(secondItem)
+})
+
+test("guoba.support.js exposes schemas, normalizes Socket paths, and hot-reloads connect diff cleanly", async t => {
+  const { adapter, supportGuoba, normalizeConnectItem } = await loadPlugin(t)
+  const guoba = supportGuoba()
+
+  assert.equal(guoba.pluginInfo.name, "Philia-Plugin")
+  const fields = guoba.configInfo.schemas.map(s => s.field)
+  assert.deepEqual(fields, [
+    "permission",
+    "bot.cache_group_member",
+    "bot.ignore_self",
+    "bot.reconn_interval",
+    "connect",
+  ])
+  const connectSubSchemas = guoba.configInfo.schemas.find(s => s.field === "connect").componentProps.schemas
+  assert.ok(connectSubSchemas.some(s => s.field === "access_token"))
+
+  // Path normalization matches Set() file:// rule for Socket Client
+  assert.equal(
+    normalizeConnectItem({ type: "Socket", role: "Client", path: "/tmp/custom.sock" }).path,
+    "file:///tmp/custom.sock",
+  )
+  assert.equal(
+    normalizeConnectItem({ type: "Socket", role: "Client", path: "tcp://127.0.0.1:2536" }).path,
+    "tcp://127.0.0.1:2536",
+  )
+
+  const Result = {
+    ok: (data, message) => ({ ok: true, data, message }),
+    error: message => ({ ok: false, message }),
+  }
+
+  const s1 = { type: "Socket", role: "Server", path: "tcp://127.0.0.1:0", opts: options }
+  const s2Path = await unusedTcpPath()
+  const s2 = { type: "Socket", role: "Server", path: s2Path, name: "Second", opts: options }
+  t.after(async () => {
+    await adapter.closeConnection(s1)
+    await adapter.closeConnection(s2)
+  })
+
+  // First save starts s1
+  const res1 = await guoba.configInfo.setConfigData(
+    {
+      permission: "all",
+      bot: { cache_group_member: true, ignore_self: true, reconn_interval: 8 },
+      connect: [s1],
+    },
+    { Result },
+  )
+  assert.equal(res1.ok, true)
+  assert.equal(adapter.servers.size, 1)
+  assert.equal(guoba.configInfo.getConfigData().permission, "all")
+  assert.equal(guoba.configInfo.getConfigData().bot.reconn_interval, 8)
+
+  // Second save replaces s1 with s2 -> hot-closes s1 and starts s2
+  const res2 = await guoba.configInfo.setConfigData(
+    { connect: [{ ...s2, access_token: "tok-123" }] },
+    { Result },
+  )
+  assert.equal(res2.ok, true)
+  assert.equal(adapter.servers.size, 1)
+  assert.equal(adapter.getConnectionInfo(s1).state, "离线")
+  assert.equal(adapter.getConnectionInfo(s2).state, "在线")
+  assert.equal(guoba.configInfo.getConfigData().connect[0].access_token, "tok-123")
+
+  // Third save removes all -> hot-closes s2
+  const res3 = await guoba.configInfo.setConfigData({ connect: [] }, { Result })
+  assert.equal(res3.ok, true)
+  assert.equal(adapter.servers.size, 0)
+})
+
+test("remote UIN switch cleans up old Bot[prevId]/Bot.uin and Server closeConnection cleans up Bot[id]/Bot.uin", async t => {
+  const { adapter, botHost, events } = await loadPlugin(t)
+  let currentUin = "uin-old"
+  const fixture = implementation(t, "Socket", {
+    getSelfInfo: () => ({ id: currentUin, name: "SwitchFixture" }),
+  })
+  await fixture.server.listen("tcp://127.0.0.1:0")
+  const item = {
+    type: "Socket",
+    role: "Client",
+    path: "tcp://127.0.0.1:" + fixture.listener().address().port,
+    access_token: "secret-tok",
+    opts: options,
+  }
+
+  t.after(() => adapter.closeConnection(item))
+
+  await adapter.connect(item, () => {})
+  const clientEntry = adapter.clients.get("Socket:Client:" + item.path)
+  assert.match(clientEntry?.signature ?? "", /token=secret-tok/)
+  assert.ok(botHost["uin-old"])
+  assert.ok(botHost.uin.includes("uin-old"))
+
+  // Simulate remote account switch on the same client connection
+  const client = botHost["uin-old"].client
+  currentUin = "uin-new"
+  const connectedNew = wait(events, "connect.uin-new")
+  await adapter.login(client, () => {}, false, "Socket:Client:" + item.path)
+  await connectedNew
+  assert.equal(botHost["uin-old"], undefined)
+  assert.equal(botHost.uin.includes("uin-old"), false)
+  assert.ok(botHost["uin-new"])
+  assert.ok(botHost.uin.includes("uin-new"))
+
+  await adapter.closeConnection(item)
+  assert.equal(botHost["uin-new"], undefined)
+  assert.equal(botHost.uin.includes("uin-new"), false)
+
+  // Server role closeConnection cleans up connected Bot[id] and Bot.uin
+  const serverItem = { type: "Socket", role: "Server", path: "tcp://127.0.0.1:0", opts: options }
+  await adapter.connect(serverItem, () => {})
+  const serverKey = "Socket:Server:" + serverItem.path
+  const serverEntry = adapter.servers.get(serverKey)
+  serverEntry.botIds.add("srv-bot-1")
+  botHost["srv-bot-1"] = { client: { _botId: "srv-bot-1" } }
+  botHost.uin.push("srv-bot-1")
+
+  await adapter.closeConnection(serverItem)
+  assert.equal(botHost["srv-bot-1"], undefined)
+  assert.equal(botHost.uin.includes("srv-bot-1"), false)
 })
 
